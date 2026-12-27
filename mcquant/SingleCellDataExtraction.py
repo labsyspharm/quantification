@@ -12,6 +12,7 @@ import skimage.measure._regionprops
 import tifffile
 
 from pathlib import Path
+from ._morphology import basic_geometry
 
 #### Additional functions that can be specified by the user via intensity_props
 
@@ -49,20 +50,34 @@ def MaskChannel(mask_loaded, image_loaded_z, intensity_props=["intensity_mean"])
     return dat
 
 
-def MaskIDs(mask, mask_props=None):
+def MaskIDs(mask, mask_props=None, morphology="full"):
     """This function will extract the CellIDs and the XY positions for each
     cell based on that cells centroid
 
     Returns a dictionary object"""
 
-    all_mask_props = set(["label", "centroid", "area", "major_axis_length", "minor_axis_length", "eccentricity", "solidity", "extent", "orientation"])
-    if mask_props is not None:
-        all_mask_props = all_mask_props.union(mask_props)
+    return _measure_mask(mask, mask_props, morphology)[1]
 
-    dat = skimage.measure.regionprops_table(
-        mask,
-        properties=all_mask_props
-    )
+
+def _measure_mask(mask, mask_props, morphology):
+    """Keep intensity extraction aligned with the labels used for geometry."""
+    if morphology == "basic":
+        mask, dat = basic_geometry(mask)
+        # Accept both skimage's current axis names and its older aliases.
+        aliases = {"axis_major_length": "major_axis_length",
+                   "axis_minor_length": "minor_axis_length"}
+        extra = {aliases.get(p, p) for p in mask_props} if mask_props is not None else set()
+        extra.difference_update(("label", "centroid", "area"))
+        if extra:
+            dat.update(skimage.measure.regionprops_table(mask, properties=extra))
+    elif morphology == "full":
+        props = set(["label", "centroid", "area", "major_axis_length", "minor_axis_length",
+                     "eccentricity", "solidity", "extent", "orientation"])
+        if mask_props is not None:
+            props = props.union(mask_props)
+        dat = skimage.measure.regionprops_table(mask, properties=props)
+    else:
+        raise ValueError("morphology must be 'full' or 'basic'")
 
     name_map = {
         "CellID": "label",
@@ -77,11 +92,10 @@ def MaskIDs(mask, mask_props=None):
         "Orientation": "orientation",
     }
     for new_name, old_name in name_map.items():
-        dat[new_name] = dat[old_name]
-    for old_name in set(name_map.values()):
-        del dat[old_name]
+        if old_name in dat:
+            dat[new_name] = dat.pop(old_name)
 
-    return dat
+    return mask, dat
 
 def n_channels(image):
     """Returns the number of channel in the input image. Supports [OME]TIFF and HDF5."""
@@ -129,7 +143,8 @@ def PrepareData(image,z):
     return image_loaded_z
 
 
-def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensity_props=["intensity_mean"]):
+def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None,
+               intensity_props=["intensity_mean"], morphology="full"):
     """This function will extract the stats for each cell mask through each channel
     in the input image
 
@@ -139,6 +154,9 @@ def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensi
 
     #Get the names of the keys for the masks dictionary
     mask_names = list(masks_loaded.keys())
+    masks, geometry = {}, {}
+    for name, mask in masks_loaded.items():
+        masks[name], geometry[name] = _measure_mask(mask, mask_props, morphology)
 
     #Create empty dictionary to store channel results per mask
     dict_of_chan = {m_name: [] for m_name in mask_names}
@@ -151,7 +169,7 @@ def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensi
         for nm in range(len(mask_names)):
             #Use the above information to mask z stack
             dict_of_chan[mask_names[nm]].append(
-                MaskChannel(masks_loaded[mask_names[nm]],image_loaded_z, intensity_props=intensity_props)
+                MaskChannel(masks[mask_names[nm]],image_loaded_z, intensity_props=intensity_props)
             )
         #Print progress
         print("Finished "+str(z))
@@ -191,14 +209,15 @@ def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensi
                 zip([f"{n}_{prop_n}" for n in channel_names_loaded], [x[prop_n] for x in dict_of_chan[nm]])
             )
         # Get the cell IDs and mask properties
-        mask_properties = pd.DataFrame(MaskIDs(masks_loaded[nm], mask_props=mask_props))
+        mask_properties = pd.DataFrame(geometry[nm])
         mask_dict.update(mask_properties)
         dict_of_chan[nm] = pd.DataFrame(mask_dict).reindex(columns=sorted(mask_dict.keys(), key=col_sort))
 
     # Return the dict of dataframes for each mask
     return dict_of_chan
 
-def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intensity_props=["intensity_mean"]):
+def ExtractSingleCells(masks,image,channel_names,output, mask_props=None,
+                       intensity_props=["intensity_mean"], morphology="full"):
     """Function for extracting single cell information from input
     path containing single-cell masks, z_stack path, and channel_names path."""
 
@@ -242,7 +261,9 @@ def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intens
         m_name = m_full_name.split('.')[0]
         masks_loaded.update({str(m_name):skimage.io.imread(m,plugin='tifffile')})
 
-    scdata_z = MaskZstack(masks_loaded,image,channel_names_loaded_checked, mask_props=mask_props, intensity_props=intensity_props)
+    scdata_z = MaskZstack(masks_loaded, image, channel_names_loaded_checked,
+                          mask_props=mask_props, intensity_props=intensity_props,
+                          morphology=morphology)
     #Write the singe cell data to a csv file using the image name
 
     # Determine the image name by cutting off its extension
@@ -262,14 +283,16 @@ def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intens
                             )
 
 
-def MultiExtractSingleCells(masks,image,channel_names,output, mask_props=None, intensity_props=["intensity_mean"]):
+def MultiExtractSingleCells(masks,image,channel_names,output, mask_props=None,
+                            intensity_props=["intensity_mean"], morphology="full"):
     """Function for iterating over a list of z_stacks and output locations to
     export single-cell data from image masks"""
 
     print("Extracting single-cell data for "+str(image)+'...')
 
     #Run the ExtractSingleCells function for this image
-    ExtractSingleCells(masks,image,channel_names,output, mask_props=mask_props, intensity_props=intensity_props)
+    ExtractSingleCells(masks, image, channel_names, output, mask_props=mask_props,
+                       intensity_props=intensity_props, morphology=morphology)
 
     #Print update
     im_full_name = os.path.basename(image)
