@@ -34,7 +34,10 @@ def ParseInputDataExtract():
          See https://en.wikipedia.org/wiki/Gini_coefficient
       """
    )
-   #parser.add_argument('--suffix')
+   parser.add_argument(
+      '--round-intensity', action='store_true',
+      help="Round per-cell mean intensities to integers (nearest, ties to even)."
+   )
    parser.add_argument('--version', action='version', version=f'mcquant {__version__}')
    args = parser.parse_args()
    #Create a dictionary object to pass to the next function
@@ -42,6 +45,7 @@ def ParseInputDataExtract():
     'channel_names': args.channel_names,'output':args.output,
     'intensity_props': set(args.intensity_props if args.intensity_props is not None else []).union(["intensity_mean"]),
     'mask_props': args.mask_props,
+    'round_intensity': args.round_intensity,
    }
    #Print the dictionary object
    print(dict)
