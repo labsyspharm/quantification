@@ -18,6 +18,13 @@ Module for single-cell data extraction given a segmentation mask and multi-chann
 
 * `--channel_names` csv file containing the channel names for the z-stack (Ex: ./my_channels.csv)
 
+* `--morphology full` (default) includes all standard shape measurements.
+    Use `--morphology basic` to keep `CellID`, all marker measurements,
+    `X_centroid`, `Y_centroid` and `Area` while skipping `MajorAxisLength`,
+    `MinorAxisLength`, `Eccentricity`, `Solidity`, `Extent` and `Orientation`.
+    Add specific measurements back with, for example, `--morphology basic --mask_props solidity`.
+    The equivalent Python keyword is `morphology="basic"`.
+
 * `--mask_props` Space separated list of additional metrics to be calculated for every mask.
     This is intended for metrics that depend only on the cell mask. If the metric depends
     on signal intensity, use `--intensity-props` instead.

@@ -14,6 +14,11 @@ def ParseInputDataExtract():
    parser.add_argument('--channel_names', required=True)
    parser.add_argument('--output', required=True)
    parser.add_argument(
+      '--morphology', choices=('full', 'basic'), default='full',
+      help="Use all default shape metrics (full) or only CellID, centroids and area "
+           "(basic). Both modes include marker measurements and --mask_props."
+   )
+   parser.add_argument(
       '--mask_props', nargs = "+",
       help="""
          Space separated list of additional metrics to be calculated for every mask.
@@ -42,6 +47,7 @@ def ParseInputDataExtract():
     'channel_names': args.channel_names,'output':args.output,
     'intensity_props': set(args.intensity_props if args.intensity_props is not None else []).union(["intensity_mean"]),
     'mask_props': args.mask_props,
+    'morphology': args.morphology,
    }
    #Print the dictionary object
    print(dict)
