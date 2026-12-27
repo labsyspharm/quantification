@@ -11,6 +11,10 @@ def ParseInputDataExtract():
    parser = argparse.ArgumentParser()
    parser.add_argument('--masks',nargs='+', required=True)
    parser.add_argument('--image', required=True)
+   parser.add_argument(
+      '--workers', type=int, default=1,
+      help='Maximum processes for default 2-D mask geometry (default: 1).'
+   )
    parser.add_argument('--channel_names', required=True)
    parser.add_argument('--output', required=True)
    parser.add_argument(
@@ -37,8 +41,11 @@ def ParseInputDataExtract():
    #parser.add_argument('--suffix')
    parser.add_argument('--version', action='version', version=f'mcquant {__version__}')
    args = parser.parse_args()
+   if args.workers < 1:
+      parser.error('--workers must be a positive integer')
    #Create a dictionary object to pass to the next function
    dict = {'masks': args.masks, 'image': args.image,\
+    'workers': args.workers,
     'channel_names': args.channel_names,'output':args.output,
     'intensity_props': set(args.intensity_props if args.intensity_props is not None else []).union(["intensity_mean"]),
     'mask_props': args.mask_props,

@@ -12,6 +12,11 @@ Module for single-cell data extraction given a segmentation mask and multi-chann
 
 * `--masks` Paths to where masks are stored (Ex: ./segmentation/cellMask.tif) -> If multiple masks are selected the first mask will be used for spatial feature extraction but all will be quantified
 
+* `--workers N` Use up to N processes to measure the standard shape and spatial features of 2D masks. The default is 1. Choose a positive integer within your CPU allocation. For example, add `--workers 4` to the command above for a large slide on four CPUs.
+    * Cells are grouped in batches of 256 by label. Smaller masks run in the parent process. Marker intensity measurements are unchanged. Requests for extra mask properties (`--mask_props`) use the original serial calculation.
+    * Workers share one read-only mask. Contiguous TIFF masks can be mapped directly. For other masks, allow temporary disk space for one uncompressed mask. Worker startup and memory overhead can outweigh speedups on small samples.
+    * The option limits morphology processes. TIFF decoders and numerical libraries can also use threads. When running several slides concurrently, divide the allocated CPUs across tasks.
+
 * `--image` Path to image(s) for quantification.  (Ex: ./registration/*.h5) -> works with .h(df)5 or .tif(f)
 
 * `--output` Path to output directory. (Ex: ./feature_extraction)

@@ -13,6 +13,8 @@ import tifffile
 
 from pathlib import Path
 
+from ._parallel import parallel_geometry
+
 #### Additional functions that can be specified by the user via intensity_props
 
 ## Function to calculate median intensity values per mask 
@@ -49,7 +51,7 @@ def MaskChannel(mask_loaded, image_loaded_z, intensity_props=["intensity_mean"])
     return dat
 
 
-def MaskIDs(mask, mask_props=None):
+def MaskIDs(mask, mask_props=None, workers=1):
     """This function will extract the CellIDs and the XY positions for each
     cell based on that cells centroid
 
@@ -59,10 +61,12 @@ def MaskIDs(mask, mask_props=None):
     if mask_props is not None:
         all_mask_props = all_mask_props.union(mask_props)
 
-    dat = skimage.measure.regionprops_table(
-        mask,
-        properties=all_mask_props
-    )
+    if not isinstance(workers, (int, np.integer)) or workers < 1:
+        raise ValueError("workers must be a positive integer")
+    if workers > 1 and not mask_props and mask.ndim == 2 and mask.dtype.kind in "iu":
+        dat = parallel_geometry(mask, workers)
+    else:
+        dat = skimage.measure.regionprops_table(mask, properties=all_mask_props)
 
     name_map = {
         "CellID": "label",
@@ -129,7 +133,8 @@ def PrepareData(image,z):
     return image_loaded_z
 
 
-def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensity_props=["intensity_mean"]):
+def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None,
+               intensity_props=("intensity_mean",), workers=1):
     """This function will extract the stats for each cell mask through each channel
     in the input image
 
@@ -151,7 +156,8 @@ def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensi
         for nm in range(len(mask_names)):
             #Use the above information to mask z stack
             dict_of_chan[mask_names[nm]].append(
-                MaskChannel(masks_loaded[mask_names[nm]],image_loaded_z, intensity_props=intensity_props)
+                MaskChannel(np.asarray(masks_loaded[mask_names[nm]]), image_loaded_z,
+                            intensity_props=intensity_props)
             )
         #Print progress
         print("Finished "+str(z))
@@ -191,14 +197,17 @@ def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensi
                 zip([f"{n}_{prop_n}" for n in channel_names_loaded], [x[prop_n] for x in dict_of_chan[nm]])
             )
         # Get the cell IDs and mask properties
-        mask_properties = pd.DataFrame(MaskIDs(masks_loaded[nm], mask_props=mask_props))
+        mask_properties = pd.DataFrame(
+            MaskIDs(masks_loaded[nm], mask_props=mask_props, workers=workers)
+        )
         mask_dict.update(mask_properties)
         dict_of_chan[nm] = pd.DataFrame(mask_dict).reindex(columns=sorted(mask_dict.keys(), key=col_sort))
 
     # Return the dict of dataframes for each mask
     return dict_of_chan
 
-def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intensity_props=["intensity_mean"]):
+def ExtractSingleCells(masks, image, channel_names, output, mask_props=None,
+                       intensity_props=("intensity_mean",), workers=1):
     """Function for extracting single cell information from input
     path containing single-cell masks, z_stack path, and channel_names path."""
 
@@ -240,9 +249,16 @@ def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intens
     for m in masks:
         m_full_name = os.path.basename(m)
         m_name = m_full_name.split('.')[0]
-        masks_loaded.update({str(m_name):skimage.io.imread(m,plugin='tifffile')})
+        if workers > 1 and not mask_props:
+            try:
+                masks_loaded[m_name] = tifffile.memmap(m, mode="r")
+            except ValueError:  # Compressed or tiled TIFF.
+                masks_loaded[m_name] = tifffile.imread(m)
+        else:
+            masks_loaded[m_name] = skimage.io.imread(m, plugin='tifffile')
 
-    scdata_z = MaskZstack(masks_loaded,image,channel_names_loaded_checked, mask_props=mask_props, intensity_props=intensity_props)
+    scdata_z = MaskZstack(masks_loaded, image, channel_names_loaded_checked,
+                          mask_props=mask_props, intensity_props=intensity_props, workers=workers)
     #Write the singe cell data to a csv file using the image name
 
     # Determine the image name by cutting off its extension
@@ -262,14 +278,16 @@ def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intens
                             )
 
 
-def MultiExtractSingleCells(masks,image,channel_names,output, mask_props=None, intensity_props=["intensity_mean"]):
+def MultiExtractSingleCells(masks, image, channel_names, output, mask_props=None,
+                            intensity_props=("intensity_mean",), workers=1):
     """Function for iterating over a list of z_stacks and output locations to
     export single-cell data from image masks"""
 
     print("Extracting single-cell data for "+str(image)+'...')
 
     #Run the ExtractSingleCells function for this image
-    ExtractSingleCells(masks,image,channel_names,output, mask_props=mask_props, intensity_props=intensity_props)
+    ExtractSingleCells(masks, image, channel_names, output, mask_props=mask_props,
+                       intensity_props=intensity_props, workers=workers)
 
     #Print update
     im_full_name = os.path.basename(image)
