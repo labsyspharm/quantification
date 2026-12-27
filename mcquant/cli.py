@@ -2,9 +2,11 @@
 #data extraction functions
 #Joshua Hess
 from . import ParseInput
-from . import SingleCellDataExtraction
 
 def main():
+    # Spawned geometry workers do not need pandas, h5py or the image readers.
+    from . import SingleCellDataExtraction
+
     #Parse the command line arguments
     args = ParseInput.ParseInputDataExtract()
     #Run the MultiExtractSingleCells function

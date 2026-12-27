@@ -11,6 +11,7 @@ dependencies = [
   "pandas",
   "numpy",
   "scikit-image>=0.23.2",
+  "scipy",
   "imagecodecs",
 ]
 

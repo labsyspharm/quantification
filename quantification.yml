@@ -4,4 +4,5 @@ dependencies:
   - h5py
   - pandas
   - numpy
+  - scipy
   - imagecodecs
