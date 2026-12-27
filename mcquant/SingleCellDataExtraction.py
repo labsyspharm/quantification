@@ -2,7 +2,7 @@
 #Joshua Hess
 
 #Import necessary modules
-import skimage.io
+from contextlib import contextmanager
 import h5py
 import pandas as pd
 import numpy as np
@@ -12,6 +12,8 @@ import skimage.measure._regionprops
 import tifffile
 
 from pathlib import Path
+
+from ._means import block_means, compact_mask, round_means
 
 #### Additional functions that can be specified by the user via intensity_props
 
@@ -49,20 +51,37 @@ def MaskChannel(mask_loaded, image_loaded_z, intensity_props=["intensity_mean"])
     return dat
 
 
+def _default_geometry(mask):
+    """Measure one cell at a time so cached region images can be released."""
+    regions = skimage.measure.regionprops(mask)
+    columns = ("centroid-0", "centroid-1", "area", "major_axis_length",
+               "minor_axis_length", "eccentricity", "solidity", "extent", "orientation")
+    values = np.empty((len(columns), len(regions)), dtype=float)
+    labels = np.empty(len(regions), dtype=np.intp)
+    # Pop in reverse label order to avoid retaining every region's cached
+    # moments, binary images and convex hulls until the table is complete.
+    while regions:
+        region = regions.pop()
+        i = len(regions)
+        labels[i] = region.label
+        values[:, i] = (*region.centroid, region.area, region.axis_major_length,
+                        region.axis_minor_length, region.eccentricity, region.solidity,
+                        region.extent, region.orientation)
+    return dict(zip(columns, values), label=labels)
+
+
 def MaskIDs(mask, mask_props=None):
     """This function will extract the CellIDs and the XY positions for each
     cell based on that cells centroid
 
     Returns a dictionary object"""
 
-    all_mask_props = set(["label", "centroid", "area", "major_axis_length", "minor_axis_length", "eccentricity", "solidity", "extent", "orientation"])
-    if mask_props is not None:
-        all_mask_props = all_mask_props.union(mask_props)
-
-    dat = skimage.measure.regionprops_table(
-        mask,
-        properties=all_mask_props
-    )
+    if not mask_props and mask.ndim == 2:
+        dat = _default_geometry(mask)
+    else:
+        props = {"label", "centroid", "area", "major_axis_length", "minor_axis_length",
+                 "eccentricity", "solidity", "extent", "orientation"}
+        dat = skimage.measure.regionprops_table(mask, properties=props.union(mask_props or ()))
 
     name_map = {
         "CellID": "label",
@@ -83,78 +102,86 @@ def MaskIDs(mask, mask_props=None):
 
     return dat
 
+
+@contextmanager
+def _open_image(image):
+    suffix = Path(image).suffix
+    if suffix in ('.tiff', '.tif', '.btf'):
+        with tifffile.TiffFile(image) as tif:
+            yield tif
+    elif suffix in ('.h5', '.hdf5'):
+        with h5py.File(image, 'r') as f:
+            yield f[next(iter(f))]
+    else:
+        raise ValueError('mcquant currently supports [OME]TIFF and HDF5 formats only')
+
+
 def n_channels(image):
-    """Returns the number of channel in the input image. Supports [OME]TIFF and HDF5."""
+    """Return the number of channels in a TIFF or HDF5 image."""
+    with _open_image(image) as source:
+        if isinstance(source, tifffile.TiffFile):
+            shape = source.series[0].shape
+            if len(shape) == 2:
+                return 1
+            if len(shape) == 3:
+                return min(shape)
+            raise ValueError('mcquant supports only 2D/3D images.')
+        return source.shape[3]
 
-    image_path = Path(image)
 
-    if image_path.suffix in ['.tiff', '.tif', '.btf']:
-        s = tifffile.TiffFile(image).series[0]
-        ndim = len(s.shape)
-        if ndim == 2: return 1
-        elif ndim == 3: return min(s.shape)
-        else: raise Exception('mcquant supports only 2D/3D images.')
+def _read_plane(source, z):
+    if isinstance(source, tifffile.TiffFile):
+        return source.pages[z].asarray()
+    return source[0, :, :, z]
 
-    elif image_path.suffix in ['.h5', '.hdf5']:
-        f = h5py.File(image, 'r')
-        dat_name = list(f.keys())[0]
-        return f[dat_name].shape[3]
 
+def PrepareData(image, z):
+    """Read one channel for callers that need an entire plane."""
+    with _open_image(image) as source:
+        return _read_plane(source, z)
+
+
+def _measure_channel(source, z, masks, geometry, intensity_props, round_intensity):
+    if isinstance(source, tifffile.TiffFile):
+        page = source.pages[z]
+        shape, dtype = page.shape, page.dtype
     else:
-        raise Exception('mcquant currently supports [OME]TIFF and HDF5 formats only')
+        shape, dtype = source.shape[1:3], source.dtype
+    if any(mask.shape != shape for mask in masks.values()):
+        raise ValueError("Image and segmentation masks must have matching dimensions")
 
-def PrepareData(image,z):
-    """Function for preparing input for maskzstack function. Connecting function
-    to use with mc micro ilastik pipeline"""
-
-    image_path = Path(image)
-
-    #Check to see if image tif(f)
-    if image_path.suffix in ['.tiff', '.tif', '.btf']:
-        image_loaded_z = tifffile.imread(image, key=z)
-
-    #Check to see if image is hdf5
-    elif image_path.suffix in ['.h5', '.hdf5']:
-        #Read the image
-        f = h5py.File(image,'r')
-        #Get the dataset name from the h5 file
-        dat_name = list(f.keys())[0]
-        #Retrieve the z^th channel
-        image_loaded_z = f[dat_name][0,:,:,z]
-
+    # Keep the original reduction order for floating-point images and use
+    # regionprops for additional statistics requiring individual pixel values.
+    if (set(intensity_props) == {"intensity_mean"} and len(shape) == 2
+            and dtype.kind in "iu" and dtype.itemsize <= 2):
+        result = block_means(source, z, masks, geometry)
     else:
-        raise Exception('mcquant currently supports [OME]TIFF and HDF5 formats only')
+        plane = _read_plane(source, z)
+        result = {name: MaskChannel(mask, plane, intensity_props)
+                  for name, mask in masks.items()}
+    if round_intensity:
+        for data in result.values():
+            data["intensity_mean"] = round_means(data["intensity_mean"], dtype)
+    return result
 
-    #Return the objects
-    return image_loaded_z
 
-
-def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensity_props=["intensity_mean"]):
-    """This function will extract the stats for each cell mask through each channel
-    in the input image
-
-    mask_loaded: dictionary containing Tiff masks that represents the cells in your image.
-
-    z_stack: Multichannel z stack image"""
-
-    #Get the names of the keys for the masks dictionary
-    mask_names = list(masks_loaded.keys())
-
-    #Create empty dictionary to store channel results per mask
-    dict_of_chan = {m_name: [] for m_name in mask_names}
-    #Get the z channel and the associated channel name from list of channel names
-    for z in range(len(channel_names_loaded)):
-        #Run the data Prep function
-        image_loaded_z = PrepareData(image,z)
-
-        #Iterate through number of masks to extract single cell data
-        for nm in range(len(mask_names)):
-            #Use the above information to mask z stack
-            dict_of_chan[mask_names[nm]].append(
-                MaskChannel(masks_loaded[mask_names[nm]],image_loaded_z, intensity_props=intensity_props)
-            )
-        #Print progress
-        print("Finished "+str(z))
+def MaskZstack(masks_loaded, image, channel_names_loaded, mask_props=None,
+               intensity_props=("intensity_mean",), round_intensity=False):
+    """Measure each channel once for all masks, reusing each mask's geometry."""
+    masks = {}
+    geometry = {}
+    original_ids = {}
+    for name, mask in masks_loaded.items():
+        masks[name], original_ids[name] = compact_mask(mask)
+        geometry[name] = MaskIDs(masks[name], mask_props)
+    dict_of_chan = {name: [] for name in masks_loaded}
+    with _open_image(image) as source:
+        for z in range(len(channel_names_loaded)):
+            results = _measure_channel(source, z, masks, geometry,
+                                       intensity_props, round_intensity)
+            for name, data in results.items():
+                dict_of_chan[name].append(data)
+            print("Finished "+str(z))
 
     # Column order according to histoCAT convention (Move xy position to end with spatial information)
     last_cols = (
@@ -179,7 +206,7 @@ def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensi
             return -1
 
     #Iterate through the masks and format quantifications for each mask and property
-    for nm in mask_names:
+    for nm in masks_loaded:
         mask_dict = {}
         # Mean intensity is default property, stored without suffix
         mask_dict.update(
@@ -191,14 +218,18 @@ def MaskZstack(masks_loaded,image,channel_names_loaded, mask_props=None, intensi
                 zip([f"{n}_{prop_n}" for n in channel_names_loaded], [x[prop_n] for x in dict_of_chan[nm]])
             )
         # Get the cell IDs and mask properties
-        mask_properties = pd.DataFrame(MaskIDs(masks_loaded[nm], mask_props=mask_props))
-        mask_dict.update(mask_properties)
-        dict_of_chan[nm] = pd.DataFrame(mask_dict).reindex(columns=sorted(mask_dict.keys(), key=col_sort))
+        if original_ids[nm] is not None:
+            geometry[nm]["CellID"] = original_ids[nm]
+        mask_dict.update(geometry[nm])
+        dict_of_chan[nm] = pd.DataFrame(
+            mask_dict, columns=sorted(mask_dict, key=col_sort), copy=False
+        )
 
     # Return the dict of dataframes for each mask
     return dict_of_chan
 
-def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intensity_props=["intensity_mean"]):
+def ExtractSingleCells(masks, image, channel_names, output, mask_props=None,
+                       intensity_props=("intensity_mean",), round_intensity=False):
     """Function for extracting single cell information from input
     path containing single-cell masks, z_stack path, and channel_names path."""
 
@@ -240,9 +271,14 @@ def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intens
     for m in masks:
         m_full_name = os.path.basename(m)
         m_name = m_full_name.split('.')[0]
-        masks_loaded.update({str(m_name):skimage.io.imread(m,plugin='tifffile')})
+        with tifffile.TiffFile(m) as tif:
+            # Map contiguous masks directly without a second in-memory copy.
+            out = "memmap" if tif.pages[0].is_memmappable else None
+            masks_loaded[m_name] = np.asarray(tif.asarray(out=out))
 
-    scdata_z = MaskZstack(masks_loaded,image,channel_names_loaded_checked, mask_props=mask_props, intensity_props=intensity_props)
+    scdata_z = MaskZstack(masks_loaded, image, channel_names_loaded_checked,
+                          mask_props, intensity_props, round_intensity)
+    del masks_loaded
     #Write the singe cell data to a csv file using the image name
 
     # Determine the image name by cutting off its extension
@@ -262,14 +298,16 @@ def ExtractSingleCells(masks,image,channel_names,output, mask_props=None, intens
                             )
 
 
-def MultiExtractSingleCells(masks,image,channel_names,output, mask_props=None, intensity_props=["intensity_mean"]):
+def MultiExtractSingleCells(masks, image, channel_names, output, mask_props=None,
+                            intensity_props=("intensity_mean",), round_intensity=False):
     """Function for iterating over a list of z_stacks and output locations to
     export single-cell data from image masks"""
 
     print("Extracting single-cell data for "+str(image)+'...')
 
     #Run the ExtractSingleCells function for this image
-    ExtractSingleCells(masks,image,channel_names,output, mask_props=mask_props, intensity_props=intensity_props)
+    ExtractSingleCells(masks, image, channel_names, output, mask_props,
+                       intensity_props, round_intensity)
 
     #Print update
     im_full_name = os.path.basename(image)
